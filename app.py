@@ -214,6 +214,11 @@ class Material(BaseModel):
     useful_words: list[str]
     example: str
     starters: list[str]
+    questions: list[str]
+
+
+class Questions(BaseModel):
+    questions: list[str]
 
 
 class Feedback(BaseModel):
@@ -409,7 +414,8 @@ title: short. task: one or two clear sentences.
 activities: seven short idea phrases in a logical order, like "Take a shower".
 useful_words: six words or phrases. example: a first-person model paragraph of
 four to six sentences using some of the ideas.
-starters: four easy sentence starters, like "I usually eat..."."""
+starters: four easy sentence starters, like "I usually eat...".
+questions: six simple questions to answer in the writing, like "What time do you wake up?"."""
     prompt = (
         f"Theme: {theme}. Pick an unusual but easy angle. "
         f"Do not repeat these titles: {', '.join(avoid) or 'none'}."
@@ -697,6 +703,41 @@ class App:
 # ---------- Writing practice -------------------------------------------------
 
 
+FIXED_QUESTIONS = {
+    "My daily routine": [
+        "What time do you wake up?",
+        "What do you usually eat for breakfast?",
+        "What do you do in the morning?",
+        "What do you do in the afternoon?",
+        "What do you do in the evening?",
+        "What time do you go to bed?",
+    ],
+}
+
+
+def show_questions(questions: list[str]) -> None:
+    if questions:
+        st.markdown("**Try to answer these questions:**\n\n" + "\n".join(f"- {q}" for q in questions))
+
+
+def topic_questions(ai: GeminiRotator, level: str, title: str, task: str) -> list[str]:
+    """Fixed questions if the topic has them, otherwise ask the AI once per session."""
+    if title in FIXED_QUESTIONS:
+        return FIXED_QUESTIONS[title]
+    cache = st.session_state.setdefault("topic_questions", {})
+    if (level, task) not in cache:
+        system = (
+            f"Write six short, simple questions, in logical order, that help an English "
+            f"learner at CEFR {level} write about the topic."
+        )
+        try:
+            with st.spinner("Writing questions..."):
+                cache[level, task] = ai.generate(f"Topic: {task}", system, Questions).questions
+        except AIError as exc:
+            st.caption(f"Questions are not available right now. {exc}")
+    return cache.get((level, task), [])
+
+
 def choose_task(ai: GeminiRotator) -> tuple[str, str, str, str]:
     """Topic pickers. Returns (level, category, topic title, task)."""
     left, right = st.columns([1, 2])
@@ -727,6 +768,7 @@ def choose_task(ai: GeminiRotator) -> tuple[str, str, str, str]:
             st.write(m.task)
             st.markdown("\n".join(f"- {a}" for a in m.activities))
             st.markdown(f"**Useful words:** {', '.join(m.useful_words)}")
+            show_questions(getattr(m, "questions", []))
             if level == "A1":
                 st.markdown(f"**Start with:** {' / '.join(m.starters)}")
             with st.expander("Example (don't copy it exactly)"):
@@ -744,6 +786,8 @@ def choose_task(ai: GeminiRotator) -> tuple[str, str, str, str]:
             placeholder="e.g. Describe your dream job",
             persist_state="session",
         ).strip()
+        if task:
+            show_questions(topic_questions(ai, level, task[:60], task))
         return level, category, task[:60] or "Free writing", task or "Free writing"
 
     title = st.selectbox(
@@ -754,6 +798,7 @@ def choose_task(ai: GeminiRotator) -> tuple[str, str, str, str]:
     )
     task, useful = WRITING_TOPICS[category][title]
     st.info(f"**Task:** {task}\n\n**Useful language:** {useful}")
+    show_questions(topic_questions(ai, level, title, task))
     return level, category, title, task
 
 
