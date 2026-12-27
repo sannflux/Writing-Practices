@@ -546,7 +546,8 @@ class SheetStore:
 
 
 @st.cache_resource(show_spinner="Connecting to Google Sheets...")
-def get_store(spreadsheet_id: str, _service_account: dict) -> SheetStore:
+def get_store(spreadsheet_id: str, _service_account: dict, layout: str) -> SheetStore:
+    load_data.clear()  # drop rows that were read with an older layout
     return SheetStore(_service_account, spreadsheet_id)
 
 
@@ -1313,7 +1314,7 @@ def main() -> None:
 
     try:
         ai = GeminiRotator(get_key_pool(keys))
-        store = get_store(spreadsheet_id, account)
+        store = get_store(spreadsheet_id, account, str(SHEET_COLUMNS))
     except Exception as exc:
         st.error(describe_sheet_error(exc, account["client_email"]))
         st.button("Try again")
