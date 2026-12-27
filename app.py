@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import difflib
 import html
+import random
 import re
 import threading
 import time
@@ -94,6 +95,11 @@ REVIEW_INTERVALS_DAYS = [1, 3]
 # =============================================================================
 
 CUSTOM_CATEGORY = "My own topic"
+RANDOM_CATEGORY = "Random (made by AI)"
+THEMES = [
+    "Daily routine", "School", "Work", "Food", "Weekend", "Housework", "Shopping",
+    "Travel", "Family and friends", "Hobbies", "Health and sport", "A short story", "Opinion",
+]
 
 WRITING_TOPICS: dict[str, dict[str, tuple[str, str]]] = {
     "Daily life": {
@@ -185,8 +191,28 @@ class Mistake(BaseModel):
 class Scores(BaseModel):
     grammar: int
     vocabulary: int
-    coherence: int
-    task: int
+    sentence_structure: int
+
+
+class VocabTip(BaseModel):
+    used: str
+    better: str
+    example: str
+
+
+class Exercise(BaseModel):
+    question: str
+    options: list[str]
+    answer: str
+    why: str
+
+
+class Material(BaseModel):
+    title: str
+    task: str
+    activities: list[str]
+    useful_words: list[str]
+    example: str
 
 
 class Feedback(BaseModel):
@@ -196,6 +222,8 @@ class Feedback(BaseModel):
     improved_version: str
     scores: Scores
     next_step: str
+    better_vocabulary: list[VocabTip]
+    exercises: list[Exercise]
 
 
 class Grade(BaseModel):
@@ -358,14 +386,33 @@ Rules:
 - Write summary, strengths, explanation and next_step in {language}.
   Keep every correction and the improved_version in English.
 - explanation: one or two short sentences that teach the rule.
-- improved_version: keep the learner's meaning, voice and paragraph breaks; fix all
-  errors and make it sound natural at level {level}.
+- improved_version: the corrected version. Keep the learner's meaning, voice and
+  paragraph breaks, and fix all errors.
 - scores: 0-100, judged against level {level}. grammar = accuracy,
-  vocabulary = range and precision, coherence = organization and flow,
-  task = how well the writing answers the task.
-- strengths: one to three specific points. next_step: one concrete thing to practice."""
+  vocabulary = range and precision, sentence_structure = variety, linking and word order.
+- strengths: one to three specific points. next_step: one concrete thing to practice.
+- better_vocabulary: three to five useful upgrades. used = the learner's word or phrase,
+  better = a more precise or natural one, example = a short sentence using it.
+- exercises: four short multiple-choice questions based on the learner's mistakes, using
+  new sentences. If there are no mistakes, practise next_step. Three options each, one
+  correct; answer = exact copy of the correct option; why = one sentence in {language}."""
     prompt = f"Task: {task}\n\n<writing>\n{text}\n</writing>"
     return ai.generate(prompt, system, Feedback)
+
+
+def random_material(ai: GeminiRotator, level: str, theme: str, avoid: list[str]) -> Material:
+    if theme == "Surprise me":
+        theme = random.choice(THEMES)
+    system = f"""You create fresh writing practice for an English learner at CEFR {level}.
+title: short. task: one or two clear sentences.
+activities: seven short idea phrases in a logical order, like "Take a shower".
+useful_words: six words or phrases. example: a first-person model paragraph of
+four to six sentences using some of the ideas."""
+    prompt = (
+        f"Theme: {theme}. Pick an unusual but easy angle. "
+        f"Do not repeat these titles: {', '.join(avoid) or 'none'}."
+    )
+    return ai.generate(prompt, system, Material)
 
 
 def grade_answer(ai: GeminiRotator, item: dict, answer: str, language: str) -> Grade:
@@ -393,7 +440,7 @@ SHEET_COLUMNS = {
     "submissions": [
         "id", "created_at", "level", "category", "topic", "word_count",
         "mistake_count", "grammar", "vocabulary", "coherence", "task", "overall",
-        "original_text", "improved_text", "summary",
+        "original_text", "improved_text", "summary", "sentence_structure",
     ],
     "mistakes": [
         "id", "submission_id", "created_at", "category", "original",
@@ -425,7 +472,9 @@ class SheetStore:
                 title=name, rows=100, cols=len(columns)
             )
             header = ws.row_values(1)
-            if not header:
+            if header == columns[: len(header)] and len(header) < len(columns):
+                if ws.col_count < len(columns):
+                    ws.add_cols(len(columns) - ws.col_count)
                 ws.update(values=[columns], range_name="A1")
             elif header[: len(columns)] != columns:
                 raise StorageError(
@@ -484,6 +533,8 @@ class SheetStore:
             df["created_at"] = pd.to_datetime(df["created_at"], errors="coerce")
             for column in df.columns.intersection(NUMERIC_COLUMNS):
                 df[column] = pd.to_numeric(df[column], errors="coerce").fillna(0)
+            if "sentence_structure" in df.columns:  # blank for older pieces
+                df["sentence_structure"] = pd.to_numeric(df["sentence_structure"], errors="coerce")
             if "correct" in df.columns:
                 df["correct"] = df["correct"].astype(str).str.upper().eq("TRUE")
             frames[name] = df.dropna(subset=["created_at"]).reset_index(drop=True)
@@ -641,15 +692,40 @@ class App:
 # ---------- Writing practice -------------------------------------------------
 
 
-def choose_task() -> tuple[str, str, str, str]:
+def choose_task(ai: GeminiRotator) -> tuple[str, str, str, str]:
     """Topic pickers. Returns (level, category, topic title, task)."""
     left, right = st.columns([1, 2])
     level = left.selectbox(
         "Level", LEVELS, index=LEVELS.index(DEFAULT_LEVEL), key="level", persist_state="session"
     )
     category = right.selectbox(
-        "Material", [*WRITING_TOPICS, CUSTOM_CATEGORY], key="category", persist_state="session"
+        "Material", [RANDOM_CATEGORY, *WRITING_TOPICS, CUSTOM_CATEGORY], key="category", persist_state="session"
     )
+    if category == RANDOM_CATEGORY:
+        theme = st.selectbox("Theme", ["Surprise me", *THEMES], key="theme", persist_state="session")
+        if st.button("🎲 New random topic", width="stretch"):
+            past = st.session_state.setdefault("past_topics", [])
+            try:
+                with st.spinner("Creating your topic..."):
+                    material = random_material(ai, level, theme, past[-15:])
+            except AIError as exc:
+                st.error(str(exc))
+            else:
+                st.session_state["material"] = material
+                past.append(material.title)
+        m = st.session_state.get("material")
+        if not m:
+            st.info("Tap 🎲 to get a topic.")
+            return level, category, "Free writing", "Free writing"
+        with st.container(border=True):
+            st.subheader(m.title)
+            st.write(m.task)
+            st.markdown("\n".join(f"- {a}" for a in m.activities))
+            st.markdown(f"**Useful words:** {', '.join(m.useful_words)}")
+            with st.expander("Example (don't copy it exactly)"):
+                st.write(m.example)
+        return level, category, m.title, f"{m.task} Ideas: {', '.join(m.activities)}"
+
     if category == CUSTOM_CATEGORY:
         task = st.text_input(
             "Your topic or instructions",
@@ -723,9 +799,9 @@ def render_feedback(result: dict) -> None:
     submission = result["submission"]
 
     st.subheader("Your feedback")
-    columns = st.columns(5)
-    for column, name in zip(columns, ["overall", "grammar", "vocabulary", "coherence", "task"]):
-        column.metric(name.title(), submission[name])
+    columns = st.columns(4)
+    for column, name in zip(columns, ["overall", "grammar", "vocabulary", "sentence_structure"]):
+        column.metric(name.replace("_", " ").title(), submission[name])
     st.write(feedback.summary)
     for strength in feedback.strengths:
         st.markdown(f"✅ {strength}")
@@ -739,11 +815,27 @@ def render_feedback(result: dict) -> None:
             st.html(change_html(mistake.original, mistake.correction))
             st.write(mistake.explanation)
 
-    improved, changes = st.tabs(["Improved version", "What changed"])
+    improved, changes = st.tabs(["Corrected version", "What changed"])
     with improved:
         st.code(feedback.improved_version, language=None, wrap_lines=True)
     with changes:
         st.html(diff_html(submission["original_text"], feedback.improved_version))
+
+    st.markdown("#### Better vocabulary")
+    for tip in feedback.better_vocabulary:
+        st.markdown(f"**{tip.used}** → **{tip.better}**")
+        st.caption(tip.example)
+
+    st.markdown("#### Practice exercises")
+    for n, ex in enumerate(feedback.exercises, 1):
+        options = ex.options if ex.answer in ex.options else [*ex.options, ex.answer]
+        choice = st.radio(
+            f"{n}. {ex.question}", options, index=None, key=f"ex_{submission['id']}_{n}"
+        )
+        if choice == ex.answer:
+            st.success(f"Correct! {ex.why}")
+        elif choice:
+            st.error("Not yet. Try again.")
     st.info(f"**Next step:** {feedback.next_step}")
 
 
@@ -754,7 +846,7 @@ def start_over() -> None:
 
 def page_practice(app: App) -> None:
     st.header("✍️ Writing practice")
-    level, category, topic, task = choose_task()
+    level, category, topic, task = choose_task(app.ai)
 
     text = st.text_area(
         "Your writing",
@@ -777,8 +869,14 @@ def page_practice(app: App) -> None:
     if submitted:
         signature = (text, level, task, app.language)
         previous = st.session_state.get("result")
+        m = st.session_state.get("material") if category == RANDOM_CATEGORY else None
+        copied = m and difflib.SequenceMatcher(
+            a=normalize(text).lower(), b=normalize(m.example).lower(), autojunk=False
+        ).ratio() > 0.8
         if not MIN_WORDS <= words <= MAX_WORDS:
             st.warning(f"Please write between {MIN_WORDS} and {MAX_WORDS} words.")
+        elif copied:
+            st.warning("This is very close to the example. Try it in your own words.")
         elif previous and previous["signature"] == signature:
             st.info("This text has already been checked. Edit it to get new feedback.")
         else:
@@ -1039,7 +1137,7 @@ def page_progress(app: App) -> None:
 
     by_piece = subs.set_index("piece")
     st.subheader("Scores over time")
-    st.line_chart(by_piece[["overall", "grammar", "vocabulary", "coherence", "task"]])
+    st.line_chart(by_piece[["overall", "grammar", "vocabulary", "sentence_structure"]])
     st.subheader("Errors per 100 words (lower is better)")
     st.line_chart(by_piece["errors_per_100"])
 
