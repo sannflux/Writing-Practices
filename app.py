@@ -65,7 +65,7 @@ MIN_WORDS = 20
 MAX_WORDS = 600
 MAX_CHARS = 6000
 
-LEVELS = ["A2", "B1", "B2", "C1"]
+LEVELS = ["A1", "A2", "B1", "B2", "C1"]
 DEFAULT_LEVEL = "B1"
 EXPLANATION_LANGUAGES = ["English", "Bahasa Indonesia"]
 
@@ -213,6 +213,7 @@ class Material(BaseModel):
     activities: list[str]
     useful_words: list[str]
     example: str
+    starters: list[str]
 
 
 class Feedback(BaseModel):
@@ -407,7 +408,8 @@ def random_material(ai: GeminiRotator, level: str, theme: str, avoid: list[str])
 title: short. task: one or two clear sentences.
 activities: seven short idea phrases in a logical order, like "Take a shower".
 useful_words: six words or phrases. example: a first-person model paragraph of
-four to six sentences using some of the ideas."""
+four to six sentences using some of the ideas.
+starters: four easy sentence starters, like "I usually eat..."."""
     prompt = (
         f"Theme: {theme}. Pick an unusual but easy angle. "
         f"Do not repeat these titles: {', '.join(avoid) or 'none'}."
@@ -447,6 +449,8 @@ SHEET_COLUMNS = {
         "correction", "explanation", "sentence", "corrected_sentence",
     ],
     "reviews": ["created_at", "mistake_id", "answer", "correct"],
+    "vocabulary": ["id", "submission_id", "created_at", "used", "better", "example"],
+    "drafts": ["created_at", "text"],
 }
 NUMERIC_COLUMNS = [
     "word_count", "mistake_count", "grammar", "vocabulary", "coherence", "task", "overall",
@@ -722,9 +726,14 @@ def choose_task(ai: GeminiRotator) -> tuple[str, str, str, str]:
             st.write(m.task)
             st.markdown("\n".join(f"- {a}" for a in m.activities))
             st.markdown(f"**Useful words:** {', '.join(m.useful_words)}")
+            if level == "A1":
+                st.markdown(f"**Start with:** {' / '.join(m.starters)}")
             with st.expander("Example (don't copy it exactly)"):
                 st.write(m.example)
         return level, category, m.title, f"{m.task} Ideas: {', '.join(m.activities)}"
+
+    if level == "A1":
+        st.info("**Start with:** I usually... / I like... / In the morning, I... / After that, I...")
 
     if category == CUSTOM_CATEGORY:
         task = st.text_input(
@@ -786,7 +795,8 @@ def save_result(app: App, result: dict) -> None:
         already = result["attempted"] and app.store.has_submission(submission["id"])
         result["attempted"] = True
         if not already:
-            app.store.append({"submissions": [submission], "mistakes": result["mistakes"]})
+            app.store.append({"submissions": [submission], "mistakes": result["mistakes"],
+                              "vocabulary": result["vocabulary"]})
         result["saved"], result["error"] = True, ""
         load_data.clear()
     except Exception as exc:
@@ -839,6 +849,67 @@ def render_feedback(result: dict) -> None:
     st.info(f"**Next step:** {feedback.next_step}")
 
 
+def save_draft(app: App) -> None:
+    text = st.session_state.get("draft", "").strip()
+    if not text:
+        st.toast("Nothing to save yet.")
+        return
+    try:
+        app.store.append({"drafts": [{"created_at": now_local().isoformat(sep=" "), "text": text}]})
+        load_data.clear()
+        st.toast("Draft saved.")
+    except Exception as exc:
+        reconnect_if_stale(exc)
+        st.toast(describe_sheet_error(exc, app.client_email))
+
+
+def load_draft(app: App) -> None:
+    try:
+        drafts = load_data(app.spreadsheet_id, app.store)["drafts"]
+        if drafts.empty:
+            st.toast("No saved draft.")
+        else:
+            latest = drafts.sort_values("created_at", kind="stable")["text"].iloc[-1]
+            st.session_state["draft"] = latest
+    except Exception as exc:
+        reconnect_if_stale(exc)
+        st.toast(describe_sheet_error(exc, app.client_email))
+
+
+def rewrite_step(app: App, result: dict) -> None:
+    """The learner corrects their own text. Nothing here is saved to the Sheet."""
+    first = result["submission"]
+    _, level, task, _ = result["signature"]
+    st.markdown("#### Rewrite it yourself")
+    with st.form(f"rewrite_{first['id']}"):
+        text = st.text_area(
+            "Correct your own text", value=first["original_text"], height=220,
+            max_chars=MAX_CHARS, key=f"rw_{first['id']}",
+        ).strip()
+        checked = st.form_submit_button("Check rewrite", type="primary")
+    if checked:
+        if not MIN_WORDS <= count_words(text) <= MAX_WORDS:
+            st.warning(f"Please write between {MIN_WORDS} and {MAX_WORDS} words.")
+        elif normalize(text) == normalize(first["original_text"]):
+            st.info("Change something first.")
+        else:
+            try:
+                with st.spinner("Checking your rewrite..."):
+                    result["rewrite"] = analyze_writing(app.ai, text, level, task, app.language)
+            except AIError as exc:
+                st.error(str(exc))
+    again = result.get("rewrite")
+    if not again:
+        return
+    scores = {k: min(max(v, 0), 100) for k, v in again.scores.model_dump().items()}
+    scores["overall"] = round(sum(scores.values()) / len(scores))
+    for column, (name, value) in zip(st.columns(len(scores)), scores.items()):
+        column.metric(name.replace("_", " ").title(), value, delta=value - int(first[name]))
+    st.write(f"Mistakes left: {len(again.mistakes)} (before: {first['mistake_count']})")
+    for mistake in again.mistakes:
+        st.html(change_html(mistake.original, mistake.correction))
+
+
 def start_over() -> None:
     st.session_state["draft"] = ""
     st.session_state.pop("result", None)
@@ -861,6 +932,10 @@ def page_practice(app: App) -> None:
         f"{words} words (minimum {MIN_WORDS}, maximum {MAX_WORDS}). "
         "The count updates when you tap outside the box."
     )
+
+    save_col, load_col = st.columns(2)
+    save_col.button("Save draft", on_click=save_draft, args=(app,), width="stretch")
+    load_col.button("Load draft", on_click=load_draft, args=(app,), width="stretch")
 
     submit_col, reset_col = st.columns([2, 1])
     submitted = submit_col.button("Get feedback", type="primary", width="stretch")
@@ -892,6 +967,11 @@ def page_practice(app: App) -> None:
                     "feedback": feedback,
                     "submission": submission,
                     "mistakes": mistakes,
+                    "vocabulary": [
+                        {"id": uuid.uuid4().hex[:12], "submission_id": submission["id"],
+                         "created_at": submission["created_at"], **tip.model_dump()}
+                        for tip in feedback.better_vocabulary
+                    ],
                     "saved": False,
                     "attempted": False,
                     "error": "",
@@ -905,13 +985,14 @@ def page_practice(app: App) -> None:
         return
     st.divider()
     if result["saved"]:
-        st.success(f"Saved to Google Sheets ({len(result['mistakes'])} mistakes recorded).")
+        st.success(f"Saved to Google Sheets ({len(result['mistakes'])} mistakes, {len(result['vocabulary'])} words).")
     else:
         st.error(f"Your feedback is not saved yet. {result['error']}")
         if st.button("Retry saving"):
             save_result(app, result)
             st.rerun()
     render_feedback(result)
+    rewrite_step(app, result)
 
 
 # ---------- Mistake review ---------------------------------------------------
@@ -1059,9 +1140,24 @@ def all_mistakes_tab(table: pd.DataFrame) -> None:
     )
 
 
+def show_words(words: pd.DataFrame) -> None:
+    if words.empty:
+        st.info("No words saved yet. Submit a piece of writing first.")
+        return
+    words = words.sort_values("created_at", ascending=False).drop_duplicates("better")
+    st.caption("Think of a better word or phrase, then tap to check.")
+    for row in words.head(100).itertuples():
+        with st.expander(f"Instead of “{row.used}”"):
+            st.markdown(f"**{row.better}**")
+            st.write(row.example)
+
+
 def page_review(app: App) -> None:
-    st.header("🔁 Mistake review")
+    st.header("🔁 Review")
     data = app.data()
+    if st.radio("Practice", ["Mistakes", "Words"], horizontal=True, key="review_view") == "Words":
+        show_words(data["vocabulary"])
+        return
     if data["mistakes"].empty:
         st.info("No mistakes recorded yet. Submit a piece of writing first.")
         return
