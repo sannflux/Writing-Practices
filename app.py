@@ -415,7 +415,8 @@ activities: seven short idea phrases in a logical order, like "Take a shower".
 useful_words: six words or phrases. example: a first-person model paragraph of
 four to six sentences using some of the ideas.
 starters: four easy sentence starters, like "I usually eat...".
-questions: six simple questions to answer in the writing, like "What time do you wake up?"."""
+questions: six simple questions that cover the task, in the same order as the activities,
+like "What time do you wake up?"."""
     prompt = (
         f"Theme: {theme}. Pick an unusual but easy angle. "
         f"Do not repeat these titles: {', '.join(avoid) or 'none'}."
@@ -715,9 +716,36 @@ FIXED_QUESTIONS = {
 }
 
 
+A1_STARTERS = ["I usually...", "I like...", "In the morning, I...", "After that, I..."]
+
+
 def show_questions(questions: list[str]) -> None:
+    """The one guide the learner should follow."""
     if questions:
-        st.markdown("**Try to answer these questions:**\n\n" + "\n".join(f"- {q}" for q in questions))
+        st.markdown(
+            "**✏️ What to do: answer these questions in your writing.**\n\n"
+            + "\n".join(f"{n}. {q}" for n, q in enumerate(questions, 1))
+        )
+        st.caption("Write your answers as one connected text, not as a list.")
+
+
+def show_help(level: str, phrases: str = "", ideas: list[str] | None = None,
+              starters: list[str] | None = None, example: str = "") -> None:
+    """Extra support, closed by default so it doesn't compete with the questions."""
+    starters = (starters or A1_STARTERS) if level == "A1" else []
+    if not (phrases or ideas or starters or example):
+        return
+    with st.expander("💡 Need help? (optional)"):
+        st.caption("You don't have to use any of this.")
+        if starters:
+            st.markdown(f"**Start your sentences with:** {' / '.join(starters)}")
+        if phrases:
+            st.markdown(f"**Words and phrases you can use:** {phrases}")
+        if ideas:
+            st.markdown("**Ideas to write about:**\n\n" + "\n".join(f"- {i}" for i in ideas))
+        if example:
+            st.markdown("**Example (don't copy it):**")
+            st.write(example)
 
 
 def topic_questions(ai: GeminiRotator, level: str, title: str, task: str) -> list[str]:
@@ -766,17 +794,9 @@ def choose_task(ai: GeminiRotator) -> tuple[str, str, str, str]:
         with st.container(border=True):
             st.subheader(m.title)
             st.write(m.task)
-            st.markdown("\n".join(f"- {a}" for a in m.activities))
-            st.markdown(f"**Useful words:** {', '.join(m.useful_words)}")
             show_questions(getattr(m, "questions", []))
-            if level == "A1":
-                st.markdown(f"**Start with:** {' / '.join(m.starters)}")
-            with st.expander("Example (don't copy it exactly)"):
-                st.write(m.example)
+            show_help(level, ", ".join(m.useful_words), m.activities, m.starters, m.example)
         return level, category, m.title, f"{m.task} Ideas: {', '.join(m.activities)}"
-
-    if level == "A1":
-        st.info("**Start with:** I usually... / I like... / In the morning, I... / After that, I...")
 
     if category == CUSTOM_CATEGORY:
         task = st.text_input(
@@ -788,6 +808,7 @@ def choose_task(ai: GeminiRotator) -> tuple[str, str, str, str]:
         ).strip()
         if task:
             show_questions(topic_questions(ai, level, task[:60], task))
+        show_help(level)
         return level, category, task[:60] or "Free writing", task or "Free writing"
 
     title = st.selectbox(
@@ -797,8 +818,9 @@ def choose_task(ai: GeminiRotator) -> tuple[str, str, str, str]:
         persist_state="session",
     )
     task, useful = WRITING_TOPICS[category][title]
-    st.info(f"**Task:** {task}\n\n**Useful language:** {useful}")
+    st.info(f"**Task:** {task}")
     show_questions(topic_questions(ai, level, title, task))
+    show_help(level, useful)
     return level, category, title, task
 
 
