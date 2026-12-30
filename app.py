@@ -29,6 +29,7 @@ Sections
 from __future__ import annotations
 
 import difflib
+import hmac
 import html
 import random
 import re
@@ -1331,7 +1332,8 @@ def page_progress(app: App) -> None:
 # 9. APP ENTRY POINT
 # =============================================================================
 
-SECRETS_EXAMPLE = """GEMINI_API_KEY = ["first-key", "second-key"]
+SECRETS_EXAMPLE = """APP_PASSWORD = "choose-a-password"
+GEMINI_API_KEY = ["first-key", "second-key"]
 SPREADSHEET_ID = "your-spreadsheet-id"
 
 [gcp_service_account]
@@ -1375,8 +1377,46 @@ def load_secrets() -> tuple[tuple[str, ...], str, dict]:
     st.stop()
 
 
+def app_password() -> str:
+    try:
+        return str(st.secrets.get("APP_PASSWORD", ""))
+    except Exception:  # no secrets file
+        return ""
+
+
+def require_password() -> None:
+    """Stop here, before any data is loaded, until the password is typed."""
+    password = app_password()
+    if not password or st.session_state.get("unlocked"):
+        return
+
+    def login_page() -> None:
+        st.title(APP_TITLE)
+        with st.form("login"):
+            typed = st.text_input("Password", type="password")
+            submitted = st.form_submit_button("Open", type="primary")
+        if submitted:
+            if hmac.compare_digest(typed.encode(), password.encode()):
+                st.session_state.unlocked = True
+                st.rerun()
+            time.sleep(2)  # slows down guessing
+            st.error("Wrong password.")
+
+    # Same addresses as the real pages, so a /review link still works after login.
+    st.navigation(
+        [
+            st.Page(login_page, title="Practice", url_path="practice", default=True),
+            st.Page(login_page, title="Review", url_path="review"),
+            st.Page(login_page, title="Progress", url_path="progress"),
+        ],
+        position="hidden",
+    ).run()
+    st.stop()
+
+
 def main() -> None:
     st.set_page_config(page_title=APP_TITLE, page_icon="✍️", layout="centered")
+    require_password()
     keys, spreadsheet_id, account = load_secrets()
 
     try:
@@ -1391,6 +1431,8 @@ def main() -> None:
         st.title(APP_TITLE)
         language = st.selectbox("Explain mistakes in", EXPLANATION_LANGUAGES, key="language")
         st.caption(f"Model: {MODEL}")
+        if not app_password():
+            st.warning("No APP_PASSWORD in Secrets: anyone with the link can use this app.")
         key_status = st.empty()
         if st.button("Refresh data", help="Reload after editing the spreadsheet by hand"):
             load_data.clear()
