@@ -91,6 +91,11 @@ MASTERY_STREAK = 3
 # Days to wait after the 1st, 2nd, ... successful day before it is due again.
 REVIEW_INTERVALS_DAYS = [1, 3]
 
+# Progress page
+WEEKLY_GOAL = 3              # pieces of writing per week (Monday to Sunday)
+RECENT_PIECES = 5            # size of the "recent" and "before" groups
+REVIEW_WINDOW_DAYS = 30      # period used for review accuracy
+
 # =============================================================================
 # 2. WRITING TOPICS   {category: {title: (task, useful language)}}
 # =============================================================================
@@ -1247,6 +1252,27 @@ def page_review(app: App) -> None:
 # ---------- Progress ---------------------------------------------------------
 
 
+def error_rate(pieces: pd.DataFrame) -> float:
+    """Total mistakes per 100 total words, so long pieces weigh more."""
+    return pieces["mistake_count"].sum() / max(pieces["word_count"].sum(), 1) * 100
+
+
+def category_trends(mistakes: pd.DataFrame, earlier: pd.DataFrame,
+                    recent: pd.DataFrame) -> pd.DataFrame:
+    """Mistakes per 100 words in each category, earlier pieces vs. recent ones."""
+    rates = {}
+    for label, pieces in (("Before", earlier), ("Recent", recent)):
+        found = mistakes[mistakes["submission_id"].isin(pieces["id"])]
+        words = max(pieces["word_count"].sum(), 1)
+        rates[label] = found["category"].value_counts() / words * 100
+    table = pd.DataFrame(rates).fillna(0).sort_values(["Recent", "Before"], ascending=False)
+    change = table["Recent"] - table["Before"]
+    table["Trend"] = "➖ Similar"
+    table.loc[change <= -0.2, "Trend"] = "✅ Improving"
+    table.loc[change >= 0.2, "Trend"] = "⚠️ Worse"
+    return table.round(1).rename_axis("Mistake type").reset_index()
+
+
 def page_progress(app: App) -> None:
     st.header("📈 Progress")
     data = app.data()
@@ -1255,11 +1281,25 @@ def page_progress(app: App) -> None:
         st.info("Your statistics will appear after your first submission.")
         return
 
-    levels = st.multiselect("Filter by level", LEVELS, key="progress_levels")
-    subs = everything[everything["level"].isin(levels)] if levels else everything
-    if subs.empty:
-        st.info("No writing at this level yet.")
-        return
+    now = now_local()
+    today = now.date()
+    monday = today - timedelta(days=today.weekday())
+    this_week = int((everything["created_at"].dt.date >= monday).sum())
+    st.progress(
+        min(this_week / WEEKLY_GOAL, 1.0),
+        text=f"Weekly goal: {this_week} of {WEEKLY_GOAL} pieces",
+    )
+
+    used = [x for x in LEVELS if x in set(everything["level"])]
+    latest = everything["level"].iloc[-1]
+    level = st.selectbox(
+        "Level",
+        [*used, "All levels"],
+        index=used.index(latest) if latest in used else len(used),
+        key="progress_level",
+    )
+    one_level = level != "All levels"
+    subs = everything[everything["level"] == level] if one_level else everything
     subs = subs.reset_index(drop=True)
     subs["piece"] = subs.index + 1
     subs["errors_per_100"] = (
@@ -1268,41 +1308,64 @@ def page_progress(app: App) -> None:
 
     mistakes = data["mistakes"][data["mistakes"]["submission_id"].isin(subs["id"])]
     reviews = data["reviews"]
-    table = review_status(mistakes, reviews, now_local())
+    table = review_status(mistakes, reviews, now)
 
     # Compare the latest pieces with the same number of pieces before them.
-    size = min(5, len(subs) // 2)
-    score_change = error_change = None
+    size = min(RECENT_PIECES, len(subs) // 2)
     recent = subs.tail(size or 1)
+    earlier = subs.iloc[-2 * size : -size] if size else subs.iloc[0:0]
+    score_change = error_change = None
     if size:
-        earlier = subs.iloc[-2 * size : -size]
-        score_change = round(recent["overall"].mean() - earlier["overall"].mean(), 1)
-        error_change = round(recent["errors_per_100"].mean() - earlier["errors_per_100"].mean(), 1)
+        error_change = round(error_rate(recent) - error_rate(earlier), 1)
+        if one_level:  # scores are judged against a level, so don't mix levels
+            score_change = round(recent["overall"].mean() - earlier["overall"].mean(), 1)
 
     active_days = set(everything["created_at"].dt.date) | set(reviews["created_at"].dt.date)
+    cutoff = now - timedelta(days=REVIEW_WINDOW_DAYS)
+    latest_reviews = reviews[
+        reviews["mistake_id"].isin(mistakes["id"]) & (reviews["created_at"] >= cutoff)
+    ]
+    accuracy = f"{latest_reviews['correct'].mean():.0%}" if len(latest_reviews) else "-"
 
     a, b, c = st.columns(3)
     a.metric("Pieces written", len(subs))
     b.metric("Words written", f"{int(subs['word_count'].sum()):,}")
-    c.metric("Day streak", day_streak(active_days, now_local().date()))
+    c.metric("Day streak", day_streak(active_days, today))
     a, b, c = st.columns(3)
     a.metric("Recent score", round(recent["overall"].mean()), delta=score_change)
     b.metric(
         "Errors per 100 words",
-        round(recent["errors_per_100"].mean(), 1),
+        round(error_rate(recent), 1),
         delta=error_change,
         delta_color="inverse",
     )
-    accuracy = f"{reviews['correct'].mean():.0%}" if len(reviews) else "-"
-    c.metric("Review accuracy", accuracy)
+    c.metric(f"Review accuracy ({REVIEW_WINDOW_DAYS} days)", accuracy)
     st.caption(
-        "Recent = your latest pieces (up to 5), compared with the ones just before. "
-        "AI scores vary a little, so look at the trend rather than one result."
+        f"Recent = your latest pieces (up to {RECENT_PIECES}), compared with the ones "
+        "just before. AI scores vary a little, so look at the trend."
     )
 
+    st.subheader("Mistake types per 100 words")
+    trends = category_trends(mistakes, earlier, recent)
+    if trends.empty:
+        st.success("No mistakes in these pieces.")
+    else:
+        top = trends.iloc[0]
+        if top["Recent"] > 0:
+            st.info(f"Focus next: **{top['Mistake type']}**")
+        st.dataframe(trends if size else trends[["Mistake type", "Recent"]], hide_index=True)
+    if not table.empty:
+        st.caption(
+            f"{(table['status'] == 'Mastered').sum()} of {len(table)} sentence fixes "
+            "mastered. The table shows whether mistakes still appear in new writing."
+        )
+
     by_piece = subs.set_index("piece")
-    st.subheader("Scores over time")
-    st.line_chart(by_piece[["overall", "grammar", "vocabulary", "sentence_structure"]])
+    if one_level:
+        st.subheader("Scores over time")
+        st.line_chart(by_piece[["overall", "grammar", "vocabulary", "sentence_structure"]])
+    else:
+        st.caption("Choose one level to compare scores.")
     st.subheader("Errors per 100 words (lower is better)")
     st.line_chart(by_piece["errors_per_100"])
 
@@ -1310,11 +1373,6 @@ def page_progress(app: App) -> None:
     weekly = subs.groupby(subs["created_at"].dt.to_period("W").dt.start_time)["word_count"].sum()
     weekly.index = weekly.index.strftime("%Y-%m-%d")
     st.bar_chart(weekly, x_label="Week starting", y_label="Words")
-
-    if not table.empty:
-        st.subheader("Most common mistake types")
-        st.bar_chart(table["category"].value_counts(), horizontal=True, sort="-count")
-        st.caption(f"{(table['status'] == 'Mastered').sum()} of {len(table)} mistakes mastered.")
 
     st.subheader("Writing history")
     newest = subs.iloc[::-1]
